@@ -1,15 +1,19 @@
 // Brothers in Arms: Road to Hill 30 — Luma HDR + SMAA Ultra + RCAS + HDR Bloom + DLSS/FSR/XeSS mod
 // (Unreal Engine 2, 32-bit, Direct3D 9 -> Direct3D 11 via dgVoodoo2 2.87.x).
 //
-// Architecture notes (v2):
+// Architecture notes (v2.1):
 //  - Keeps internal D3D9 render targets as R8G8B8A8_UNORM (texture_format_upgrades_type = None) so BiA's 120+ ps_1_1
 //    shaders, MAD oFog distance fog, smoke, and alpha blends retain authentic D3D9 [0, 1] clamping with zero black-fog
 //    artifacts.
+//  - Resolves dgVoodoo2's typeless R8G8B8A8_TYPELESS scene targets to explicit R8G8B8A8_UNORM SRVs with zero-copy
+//    direct linearization (eliminates per-frame 1440p CopyResource snapshot whenever D3D11_BIND_SHADER_RESOURCE is set).
 //  - Upgrades the DXGI swapchain to 16-bit scRGB HDR (R16G16B16A16_FLOAT) and performs highlight expansion
 //    (PumboAutoHDR) + Exposure/Contrast/Saturation + soft peak rolloff directly in Luma_DisplayComposition.hlsl on
 //    the FP16 swapchain (preserving dark night scenes with zero black crush).
-//  - Runs FSR 4 / FSR 3 / XeSS / DLSS (via 64-bit SR Bridge "Luma-Upscaler.exe") or depth-predicated SMAA Ultra + RCAS
-//    + optional Luma pyramidal bloom cleanly after 3D scene drawing ends and before 2D HUD overlays.
+//  - High-performance draw-hook path: tracks RTVs/DSV via ReShade bind events (zero per-draw OMGetRenderTargets),
+//    skips redundant PSGetShaderResources on active scene_rtv and depth-tested shadow/cubemap passes, keeps MV/jitter
+//    bindings hot across consecutive 3D draws (flushing once before non-MV draws or finalization), caches CB
+//    registrations, and caches rejected non-scene RTVs.
 
 #define DISABLE_AUTO_DEBUGGER 1
 #define DISABLE_FOCUS_LOSS_SUPPRESSION 1
@@ -95,6 +99,25 @@ namespace
       return sig;
    }
 
+   DXGI_FORMAT GetColorSRVFormat(DXGI_FORMAT tex_format)
+   {
+      switch (tex_format)
+      {
+      case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+         return DXGI_FORMAT_R8G8B8A8_UNORM;
+      case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+         return DXGI_FORMAT_B8G8R8A8_UNORM;
+      case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+         return DXGI_FORMAT_B8G8R8X8_UNORM;
+      case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+         return DXGI_FORMAT_R16G16B16A16_FLOAT;
+      case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+         return DXGI_FORMAT_R10G10B10A2_UNORM;
+      default:
+         return tex_format;
+      }
+   }
+
    DXGI_FORMAT GetDepthSRVFormat(DXGI_FORMAT tex_format)
    {
       switch (tex_format)
@@ -126,6 +149,21 @@ namespace
 
 struct BrothersInArmsDeviceData final : public GameDeviceData
 {
+   // ---- Tracked game render target bindings (eliminates per-draw OMGetRenderTargets) ----
+   ID3D11RenderTargetView* tracked_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+   ID3D11DepthStencilView* tracked_dsv = nullptr;
+   bool rtvs_tracked = false;
+
+   // ---- Lazy MV/Jitter extra binding state ----
+   uint8_t mv_extra_rtv_state = 0; // 0 = none, 1 = mv_rtv in slot 4, 2 = reactive_rtv in slot 5
+   ID3D11RenderTargetView* mv_bound_rtv0 = nullptr;
+   ID3D11DepthStencilView* mv_bound_dsv = nullptr;
+   bool mv_jitter_bound = false;
+
+   // ---- Cached CB registration (avoids per-draw GetDesc) ----
+   ID3D11Buffer* mv_last_cb = nullptr;
+   PatchedDraws::ObjectConstants::Entry* mv_last_cb_entry = nullptr;
+
    // ---- Scene tracking ----
    bool scene_open = false;
    bool scene_finalized = false;
@@ -133,8 +171,10 @@ struct BrothersInArmsDeviceData final : public GameDeviceData
    uint32_t mv_draw_count = 0;
    uint32_t jitter_draw_count = 0;
    uint32_t diag_frames = 0;
+
    com_ptr<ID3D11Resource> scene_color;
    com_ptr<ID3D11RenderTargetView> scene_rtv;
+   com_ptr<ID3D11ShaderResourceView> scene_color_srv;
    com_ptr<ID3D11Resource> scene_depth;
    com_ptr<ID3D11ShaderResourceView> scene_depth_srv;
 
@@ -197,6 +237,7 @@ struct BrothersInArmsDeviceData final : public GameDeviceData
    ID3D11DepthStencilView* jitter_dsv = nullptr;
    bool jitter_dsv_scene = false;
    ID3D11DepthStencilView* mv_accepted_dsv = nullptr;
+   ID3D11RenderTargetView* mv_rejected_rtv = nullptr;
    ID3D11BlendState* mv_blend_state = nullptr;
    bool mv_blend_opaque = true;
    uint8_t mv_reactive_blend = 0;
@@ -287,6 +328,44 @@ class BrothersInArms final : public Game
       DeviceData* const device_data = cmd_list->get_device()->get_private_data<DeviceData>();
       const CommandListData* const cmd_list_data = cmd_list->get_private_data<CommandListData>();
       return ((device_data && device_data->game && cmd_list_data && cmd_list_data->is_primary) ? &GetGameDeviceData(*device_data).bound_states : nullptr);
+   }
+
+   static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_list, uint32_t count, const reshade::api::resource_view* rtvs, reshade::api::resource_view dsv)
+   {
+      DeviceData* const device_data = cmd_list->get_device()->get_private_data<DeviceData>();
+      const CommandListData* const cmd_list_data = cmd_list->get_private_data<CommandListData>();
+      if (!device_data || !device_data->game || !cmd_list_data || !cmd_list_data->is_primary)
+         return;
+      auto& gd = GetGameDeviceData(*device_data);
+      const uint32_t n = (std::min)(count, uint32_t(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT));
+      for (uint32_t i = 0; i < n; i++)
+         gd.tracked_rtvs[i] = reinterpret_cast<ID3D11RenderTargetView*>(rtvs[i].handle);
+      for (uint32_t i = n; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+         gd.tracked_rtvs[i] = nullptr;
+      gd.tracked_dsv = reinterpret_cast<ID3D11DepthStencilView*>(dsv.handle);
+      gd.rtvs_tracked = true;
+      gd.mv_extra_rtv_state = 0;
+   }
+
+   static void FlushMVExtraRTV(ID3D11DeviceContext* ctx, BrothersInArmsDeviceData& gd, ID3D11RenderTargetView* const* game_rtvs, ID3D11DepthStencilView* game_dsv)
+   {
+      if (gd.mv_extra_rtv_state != 0)
+      {
+         ID3D11RenderTargetView* restore[4] = { game_rtvs[0], game_rtvs[1], game_rtvs[2], game_rtvs[3] };
+         UINT count = 1;
+         for (UINT s = 3; s > 0; s--)
+         {
+            if (restore[s])
+            {
+               count = s + 1;
+               break;
+            }
+         }
+         ctx->OMSetRenderTargets(count, restore, game_dsv);
+         gd.mv_extra_rtv_state = 0;
+         gd.mv_bound_rtv0 = nullptr;
+         gd.mv_bound_dsv = nullptr;
+      }
    }
 
    // ---- Depth Buffer SRV Upgrade Hooks ----
@@ -482,15 +561,16 @@ class BrothersInArms final : public Game
 
    static bool EnsureScratchResources(ID3D11Device* device, BrothersInArmsDeviceData& gd, uint32_t w, uint32_t h, DXGI_FORMAT fmt)
    {
-      if (gd.scratch_w == w && gd.scratch_h == h && gd.scratch_fmt == fmt && gd.tex_snapshot && gd.tex_linear)
+      const DXGI_FORMAT srv_fmt = GetColorSRVFormat(fmt);
+      if (gd.scratch_w == w && gd.scratch_h == h && gd.scratch_fmt == srv_fmt && gd.tex_snapshot && gd.srv_snapshot && gd.tex_linear)
          return true;
 
       gd.ReleaseScratch();
       gd.scratch_w = w;
       gd.scratch_h = h;
-      gd.scratch_fmt = fmt;
+      gd.scratch_fmt = srv_fmt;
 
-      D3D11_TEXTURE2D_DESC snap_desc = CD3D11_TEXTURE2D_DESC(fmt, w, h, 1, 1, D3D11_BIND_SHADER_RESOURCE);
+      D3D11_TEXTURE2D_DESC snap_desc = CD3D11_TEXTURE2D_DESC(srv_fmt, w, h, 1, 1, D3D11_BIND_SHADER_RESOURCE);
       if (FAILED(device->CreateTexture2D(&snap_desc, nullptr, &gd.tex_snapshot)) ||
           FAILED(device->CreateShaderResourceView(gd.tex_snapshot.get(), nullptr, &gd.srv_snapshot)))
          return false;
@@ -597,8 +677,25 @@ class BrothersInArms final : public Game
       gd.mv_draw_count = 0;
       gd.jitter_draw_count = 0;
       gd.scene_color.reset();
+      gd.scene_color_srv.reset();
       rtv0->GetResource(&gd.scene_color);
       gd.scene_rtv = rtv0;
+
+      // Create direct SRV on scene_color (resolving TYPELESS -> UNORM) to eliminate CopyResource snapshot.
+      com_ptr<ID3D11Texture2D> color_tex;
+      if (gd.scene_color && SUCCEEDED(gd.scene_color->QueryInterface(&color_tex)))
+      {
+         D3D11_TEXTURE2D_DESC cdesc = {};
+         color_tex->GetDesc(&cdesc);
+         if ((cdesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 && cdesc.SampleDesc.Count == 1)
+         {
+            D3D11_SHADER_RESOURCE_VIEW_DESC csrv_desc = {};
+            csrv_desc.Format = GetColorSRVFormat(cdesc.Format);
+            csrv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            csrv_desc.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(color_tex.get(), &csrv_desc, &gd.scene_color_srv);
+         }
+      }
 
       com_ptr<ID3D11Resource> new_depth;
       dsv->GetResource(&new_depth);
@@ -622,10 +719,15 @@ class BrothersInArms final : public Game
 
       gd.jitter_dsv = nullptr;
       gd.jitter_dsv_scene = false;
-      gd.mv_accepted_dsv = nullptr;
+      gd.mv_accepted_dsv = dsv;
+      gd.mv_rejected_rtv = nullptr;
       gd.mv_blend_state = nullptr;
       gd.mv_blend_opaque = true;
       gd.mv_reactive_blend = 0;
+      gd.mv_extra_rtv_state = 0;
+      gd.mv_bound_rtv0 = nullptr;
+      gd.mv_bound_dsv = nullptr;
+      gd.mv_jitter_bound = false;
       gd.bound_states.ResetDepthTest();
 
       if (gd.mv_frame_ended)
@@ -663,17 +765,14 @@ class BrothersInArms final : public Game
 
    static bool DrawWithMotionVectors(ID3D11Device* device, ID3D11DeviceContext* ctx, CommandListData& cmd_list_data, DeviceData& device_data,
       const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, const std::function<void()>& draw,
-      const com_ptr<ID3D11RenderTargetView>(&rtvs)[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT], ID3D11DepthStencilView* dsv)
+      ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
    {
       auto& gd = GetGameDeviceData(device_data);
       if (!gd.sr_active || !gd.scene_open || !gd.mv_rtv || !gd.mv_jitter_buffer || !rtvs[0] || !dsv)
          return false;
 
-      for (UINT slot = 1; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++)
-      {
-         if (rtvs[slot] && (slot != kMvTargetSlot || rtvs[slot] != gd.mv_rtv) && (slot != kMvReactiveSlot || rtvs[slot] != gd.mv_reactive_target_rtv))
-            return false;
-      }
+      if (rtvs[1] || rtvs[2] || rtvs[3])
+         return false;
 
       if (!gd.bound_states.DepthTested(ctx))
          return false;
@@ -681,13 +780,19 @@ class BrothersInArms final : public Game
       if (!gd.mv_blend_opaque)
          return false;
 
-      if (rtvs[0] != gd.scene_rtv || dsv != gd.mv_accepted_dsv)
+      if (rtvs[0] != gd.scene_rtv.get() || dsv != gd.mv_accepted_dsv)
       {
+         if (rtvs[0] == gd.mv_rejected_rtv)
+            return false;
          com_ptr<ID3D11Resource> d_res, c_res;
          dsv->GetResource(&d_res);
          rtvs[0]->GetResource(&c_res);
          if (d_res != gd.scene_depth || c_res != gd.scene_color)
+         {
+            if (c_res != gd.scene_color)
+               gd.mv_rejected_rtv = rtvs[0];
             return false;
+         }
          gd.mv_accepted_dsv = dsv;
       }
 
@@ -716,8 +821,12 @@ class BrothersInArms final : public Game
       BrothersInArmsDeviceData::ConstantsCopy constants;
       {
          const std::lock_guard lock(gd.mv_constants_mutex);
-         auto& entry = gd.mv_constants.Register(current_cb);
-         constants = gd.mv_constants.Snapshot(&entry);
+         PatchedDraws::ObjectConstants::Entry* entry = (current_cb == gd.mv_last_cb && gd.mv_last_cb_entry)
+            ? gd.mv_last_cb_entry
+            : &gd.mv_constants.Register(current_cb);
+         gd.mv_last_cb = current_cb;
+         gd.mv_last_cb_entry = entry;
+         constants = gd.mv_constants.Snapshot(entry);
       }
 
       const std::vector<uint8_t>* upload = nullptr;
@@ -739,23 +848,27 @@ class BrothersInArms final : public Game
 
       ID3D11Buffer* const current_arr[] = { current_cb };
       gd.mv_previous_constants.Bind(device, ctx, kMvPreviousSlots, { &upload, 1 }, current_arr, "BiA", { &pvs.read_size, 1 });
-      ID3D11Buffer* const jitter_cb = gd.mv_jitter_buffer.get();
-      ctx->VSSetConstantBuffers(kMvJitterSlot, 1, &jitter_cb);
+      if (!gd.mv_jitter_bound)
+      {
+         ID3D11Buffer* const jitter_cb = gd.mv_jitter_buffer.get();
+         ctx->VSSetConstantBuffers(kMvJitterSlot, 1, &jitter_cb);
+         gd.mv_jitter_bound = true;
+      }
 
-      ID3D11RenderTargetView* targets[kMvTargetSlot + 1] = {};
-      targets[0] = rtvs[0].get();
-      targets[kMvTargetSlot] = gd.mv_rtv.get();
-      ctx->OMSetRenderTargets(kMvTargetSlot + 1, targets, dsv);
+      if (gd.mv_extra_rtv_state != 1 || gd.mv_bound_rtv0 != rtvs[0] || gd.mv_bound_dsv != dsv)
+      {
+         ID3D11RenderTargetView* targets[kMvTargetSlot + 1] = {};
+         targets[0] = rtvs[0];
+         targets[kMvTargetSlot] = gd.mv_rtv.get();
+         ctx->OMSetRenderTargets(kMvTargetSlot + 1, targets, dsv);
+         gd.mv_extra_rtv_state = 1;
+         gd.mv_bound_rtv0 = rtvs[0];
+         gd.mv_bound_dsv = dsv;
+      }
 
       PatchedDraws::BindPatchedShader(ctx, pvs.shader.get(), &gd.mv_bound_vs);
       PatchedDraws::BindPatchedShader(ctx, gd.mv_last_ps, &gd.mv_bound_ps);
       draw();
-
-      // Always restore clean single-RTV binding immediately so slot 4 never leaks to non-MV passes.
-      ID3D11RenderTargetView* restore_rtv = rtvs[0].get();
-      ctx->OMSetRenderTargets(1, &restore_rtv, dsv);
-      PatchedDraws::RestoreGameShader(ctx, &gd.mv_bound_vs);
-      PatchedDraws::RestoreGameShader(ctx, &gd.mv_bound_ps);
 
       gd.scene_draw_count++;
       gd.mv_draw_count++;
@@ -764,7 +877,7 @@ class BrothersInArms final : public Game
 
    static bool DrawWithJitter(ID3D11Device* device, ID3D11DeviceContext* ctx, CommandListData& cmd_list_data, DeviceData& device_data,
       const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, const std::function<void()>& draw,
-      const com_ptr<ID3D11RenderTargetView>(&rtvs)[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT], ID3D11DepthStencilView* dsv)
+      ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
    {
       auto& gd = GetGameDeviceData(device_data);
       if (!gd.sr_active || !gd.scene_open || !gd.mv_jitter_buffer || !dsv)
@@ -790,7 +903,7 @@ class BrothersInArms final : public Game
          return false;
 
       ID3D11PixelShader* reactive_ps = nullptr;
-      if (IsReactiveMaskUsed(device_data) && gd.mv_reactive_target_rtv && rtvs[0] && rtvs[0] == gd.scene_rtv)
+      if (IsReactiveMaskUsed(device_data) && gd.mv_reactive_target_rtv && rtvs[0] && rtvs[0] == gd.scene_rtv.get())
       {
          ClassifyBoundBlend(ctx, &gd);
          if (gd.mv_reactive_blend != 0)
@@ -801,28 +914,35 @@ class BrothersInArms final : public Game
       }
 
       PatchedDraws::BindPatchedShader(ctx, pvs, &gd.mv_bound_vs);
-      ID3D11Buffer* const jitter_cb = gd.mv_jitter_buffer.get();
-      ctx->VSSetConstantBuffers(kMvJitterSlot, 1, &jitter_cb);
+      if (!gd.mv_jitter_bound)
+      {
+         ID3D11Buffer* const jitter_cb = gd.mv_jitter_buffer.get();
+         ctx->VSSetConstantBuffers(kMvJitterSlot, 1, &jitter_cb);
+         gd.mv_jitter_bound = true;
+      }
 
       if (reactive_ps)
       {
-         ID3D11RenderTargetView* targets[kMvReactiveSlot + 1] = {};
-         for (UINT s = 0; s < kMvReactiveSlot; s++)
-            targets[s] = rtvs[s].get();
-         targets[kMvReactiveSlot] = gd.mv_reactive_target_rtv.get();
-         ctx->OMSetRenderTargets(kMvReactiveSlot + 1, targets, dsv);
+         if (gd.mv_extra_rtv_state != 2 || gd.mv_bound_rtv0 != rtvs[0] || gd.mv_bound_dsv != dsv)
+         {
+            ID3D11RenderTargetView* targets[kMvReactiveSlot + 1] = {};
+            for (UINT s = 0; s < 4; s++)
+               targets[s] = rtvs[s];
+            targets[kMvReactiveSlot] = gd.mv_reactive_target_rtv.get();
+            ctx->OMSetRenderTargets(kMvReactiveSlot + 1, targets, dsv);
+            gd.mv_extra_rtv_state = 2;
+            gd.mv_bound_rtv0 = rtvs[0];
+            gd.mv_bound_dsv = dsv;
+         }
          PatchedDraws::BindPatchedShader(ctx, reactive_ps, &gd.mv_bound_ps);
+      }
+      else
+      {
+         FlushMVExtraRTV(ctx, gd, rtvs, dsv);
+         PatchedDraws::RestoreGameShader(ctx, &gd.mv_bound_ps);
       }
 
       draw();
-
-      if (reactive_ps)
-      {
-         ID3D11RenderTargetView* restore_rtvs[4] = { rtvs[0].get(), rtvs[1].get(), rtvs[2].get(), rtvs[3].get() };
-         ctx->OMSetRenderTargets(4, restore_rtvs, dsv);
-         PatchedDraws::RestoreGameShader(ctx, &gd.mv_bound_ps);
-      }
-      PatchedDraws::RestoreGameShader(ctx, &gd.mv_bound_vs);
 
       gd.scene_draw_count++;
       gd.jitter_draw_count++;
@@ -842,34 +962,7 @@ class BrothersInArms final : public Game
       if (!sr_impl)
          return false;
 
-      auto* const fill_cs = FindNativeShader(device_data.native_compute_shaders, kMotionVectorFillCSName);
-      if (!fill_cs)
-         return false;
-
       const bool write_reactive = IsReactiveMaskUsed(device_data) && gd.mv_reactive_target_srv && gd.mv_reactive_uav && gd.mv_transparency_uav;
-      struct FillCB { float reactive_scale; float reactive_threshold; float reactive_enabled; float has_depth_srv; };
-      const FillCB fill_data = { kReactiveScale, kReactiveThreshold, write_reactive ? 1.f : 0.f, gd.scene_depth_srv ? 1.f : 0.f };
-      if (!PatchedDraws::WriteDynamicConstants(device, ctx, std::addressof(gd.mv_fill_cb), &fill_data, sizeof(fill_data)))
-         return false;
-
-      {
-         DrawStateStack<DrawStateStackType::Compute> cs_state;
-         cs_state.Cache(ctx, device_data.uav_max_count);
-         ID3D11Buffer* cbs[] = { gd.mv_fill_cb.get() };
-         ID3D11ShaderResourceView* srvs[] = { gd.scene_depth_srv.get(), write_reactive ? gd.mv_reactive_target_srv.get() : nullptr };
-         ID3D11UnorderedAccessView* uavs[] = { gd.mv_uav.get(), gd.mv_device_depth_uav.get(),
-            write_reactive ? gd.mv_reactive_uav.get() : nullptr, write_reactive ? gd.mv_transparency_uav.get() : nullptr };
-         ctx->CSSetConstantBuffers(0, 1, cbs);
-         ctx->CSSetShaderResources(0, 2, srvs);
-         ctx->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
-         ctx->CSSetShader(fill_cs, nullptr, 0);
-         ctx->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
-         ID3D11UnorderedAccessView* null_uavs[4] = {};
-         ID3D11ShaderResourceView* null_srvs[2] = {};
-         ctx->CSSetUnorderedAccessViews(0, 4, null_uavs, nullptr);
-         ctx->CSSetShaderResources(0, 2, null_srvs);
-         cs_state.Restore(ctx);
-      }
 
       D3D11_TEXTURE2D_DESC out_desc = {};
       if (device_data.sr_output_color)
@@ -937,15 +1030,20 @@ class BrothersInArms final : public Game
       return true;
    }
 
-   static void FinalizeSceneBeforeHUD(ID3D11Device* device, ID3D11DeviceContext* ctx, CommandListData& cmd_list_data, DeviceData& device_data, const char* trigger_reason)
+   static void FinalizeSceneBeforeHUD(ID3D11Device* device, ID3D11DeviceContext* ctx, CommandListData& cmd_list_data, DeviceData& device_data,
+      const char* trigger_reason, ID3D11RenderTargetView* const* game_rtvs, ID3D11DepthStencilView* game_dsv)
    {
       auto& gd = GetGameDeviceData(device_data);
       if (!gd.scene_open || gd.scene_finalized || !gd.scene_color || !gd.scene_rtv)
          return;
       gd.scene_finalized = true;
 
+      // Flush any lazy MV/reactive RTV or patched shaders BEFORE caching graphics state so gfx_state.Restore restores clean game state.
+      if (game_rtvs)
+         FlushMVExtraRTV(ctx, gd, game_rtvs, game_dsv);
       PatchedDraws::RestoreGameShader(ctx, &gd.mv_bound_vs);
       PatchedDraws::RestoreGameShader(ctx, &gd.mv_bound_ps);
+      gd.mv_jitter_bound = false;
 
       com_ptr<ID3D11Texture2D> scene_tex;
       if (FAILED(gd.scene_color->QueryInterface(&scene_tex)))
@@ -962,25 +1060,54 @@ class BrothersInArms final : public Game
       gfx_state.Cache(ctx, device_data.uav_max_count);
 
       ctx->OMSetRenderTargets(0, nullptr, nullptr);
-      ctx->CopyResource(gd.tex_snapshot.get(), gd.scene_color.get());
+
+      // Zero-copy direct SRV on scene_color when supported; fallback to CopyResource snapshot otherwise.
+      ID3D11ShaderResourceView* scene_src_srv = gd.scene_color_srv.get();
+      if (!scene_src_srv)
+      {
+         ctx->CopyResource(gd.tex_snapshot.get(), gd.scene_color.get());
+         scene_src_srv = gd.srv_snapshot.get();
+      }
 
       auto* const lin_cs = FindNativeShader(device_data.native_compute_shaders, kSMAALinearizeCSName);
       auto* const pred_cs = FindNativeShader(device_data.native_compute_shaders, kDepthEdgesCSName);
+      auto* const fill_cs = FindNativeShader(device_data.native_compute_shaders, kMotionVectorFillCSName);
       bool pred_ok = false;
 
-      if (lin_cs)
+      // Single Compute DrawStateStack for Linearize + DepthEdges/MotionVectorFill.
+      if (lin_cs || (gd.sr_active && fill_cs))
       {
          DrawStateStack<DrawStateStackType::Compute> cs_state;
          cs_state.Cache(ctx, device_data.uav_max_count);
 
-         ID3D11ShaderResourceView* lin_srv = gd.srv_snapshot.get();
-         ID3D11UnorderedAccessView* lin_uav = gd.uav_linear.get();
-         ctx->CSSetUnorderedAccessViews(0, 1, &lin_uav, nullptr);
-         ctx->CSSetShaderResources(0, 1, &lin_srv);
-         ctx->CSSetShader(lin_cs, nullptr, 0);
-         ctx->Dispatch((sdesc.Width + 7) / 8, (sdesc.Height + 7) / 8, 1);
+         if (lin_cs)
+         {
+            ID3D11UnorderedAccessView* lin_uav = gd.uav_linear.get();
+            ctx->CSSetUnorderedAccessViews(0, 1, &lin_uav, nullptr);
+            ctx->CSSetShaderResources(0, 1, &scene_src_srv);
+            ctx->CSSetShader(lin_cs, nullptr, 0);
+            ctx->Dispatch((sdesc.Width + 7) / 8, (sdesc.Height + 7) / 8, 1);
+         }
 
-         if (g_smaa_enable && g_smaa_predication && !gd.sr_active && pred_cs && gd.scene_depth_srv && gd.uav_pred)
+         if (gd.sr_active && fill_cs && gd.mv_uav && gd.mv_device_depth_uav)
+         {
+            const bool write_reactive = IsReactiveMaskUsed(device_data) && gd.mv_reactive_target_srv && gd.mv_reactive_uav && gd.mv_transparency_uav;
+            struct FillCB { float reactive_scale; float reactive_threshold; float reactive_enabled; float has_depth_srv; };
+            const FillCB fill_data = { kReactiveScale, kReactiveThreshold, write_reactive ? 1.f : 0.f, gd.scene_depth_srv ? 1.f : 0.f };
+            if (PatchedDraws::WriteDynamicConstants(device, ctx, std::addressof(gd.mv_fill_cb), &fill_data, sizeof(fill_data)))
+            {
+               ID3D11Buffer* cbs[] = { gd.mv_fill_cb.get() };
+               ID3D11ShaderResourceView* srvs[] = { gd.scene_depth_srv.get(), write_reactive ? gd.mv_reactive_target_srv.get() : nullptr };
+               ID3D11UnorderedAccessView* uavs[] = { gd.mv_uav.get(), gd.mv_device_depth_uav.get(),
+                  write_reactive ? gd.mv_reactive_uav.get() : nullptr, write_reactive ? gd.mv_transparency_uav.get() : nullptr };
+               ctx->CSSetConstantBuffers(0, 1, cbs);
+               ctx->CSSetShaderResources(0, 2, srvs);
+               ctx->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
+               ctx->CSSetShader(fill_cs, nullptr, 0);
+               ctx->Dispatch((sdesc.Width + 7) / 8, (sdesc.Height + 7) / 8, 1);
+            }
+         }
+         else if (g_smaa_enable && g_smaa_predication && !gd.sr_active && pred_cs && gd.scene_depth_srv && gd.uav_pred)
          {
             if (gd.pred_tolerance_uploaded != g_smaa_pred_tolerance || !gd.cb_pred)
             {
@@ -1002,14 +1129,14 @@ class BrothersInArms final : public Game
             }
          }
 
-         ID3D11UnorderedAccessView* null_uav = nullptr;
-         ID3D11ShaderResourceView* null_srv = nullptr;
-         ctx->CSSetUnorderedAccessViews(0, 1, &null_uav, nullptr);
-         ctx->CSSetShaderResources(0, 1, &null_srv);
+         ID3D11UnorderedAccessView* null_uavs[4] = {};
+         ID3D11ShaderResourceView* null_srvs[2] = {};
+         ctx->CSSetUnorderedAccessViews(0, 4, null_uavs, nullptr);
+         ctx->CSSetShaderResources(0, 2, null_srvs);
          cs_state.Restore(ctx);
       }
 
-      ID3D11ShaderResourceView* aa_result_srv = gd.srv_snapshot.get();
+      ID3D11ShaderResourceView* aa_result_srv = scene_src_srv;
       bool aa_result_is_linear = false;
 
       const bool sr_ran = RunSuperResolution(device, ctx, device_data, gd, sdesc.Width, sdesc.Height);
@@ -1038,7 +1165,7 @@ class BrothersInArms final : public Game
 
          if (gd.cb_smaa_metrics)
          {
-            DrawSMAA(device, ctx, device_data, gd.rtv_smaa_out.get(), gd.srv_linear.get(), gd.srv_snapshot.get(),
+            DrawSMAA(device, ctx, device_data, gd.rtv_smaa_out.get(), gd.srv_linear.get(), scene_src_srv,
                pred_ok ? gd.srv_pred.get() : nullptr, gd.cb_smaa_metrics.get());
             aa_result_srv = gd.srv_smaa_out.get();
             aa_result_is_linear = false;
@@ -1052,8 +1179,15 @@ class BrothersInArms final : public Game
                   return;
                }
                ctx->OMSetRenderTargets(0, nullptr, nullptr);
-               ctx->CopyResource(gd.tex_snapshot.get(), gd.scene_color.get());
-               aa_result_srv = gd.srv_snapshot.get();
+               if (gd.scene_color_srv)
+               {
+                  aa_result_srv = gd.scene_color_srv.get();
+               }
+               else
+               {
+                  ctx->CopyResource(gd.tex_snapshot.get(), gd.scene_color.get());
+                  aa_result_srv = gd.srv_snapshot.get();
+               }
             }
          }
       }
@@ -1075,6 +1209,14 @@ class BrothersInArms final : public Game
             if (srv_karis)
                DrawBloom(device, ctx, device_data, srv_karis.get(), kBloomNMips, kBloomSigmas, &gd.srv_luma_bloom);
          }
+      }
+
+      // If reading scene_color_srv while writing to scene_rtv, snapshot first so D3D11 doesn't reject SRV+RTV hazard.
+      if (aa_result_srv == gd.scene_color_srv.get() && (g_hdr_grade_enable && g_luma_bloom_enable && gd.srv_luma_bloom))
+      {
+         ctx->OMSetRenderTargets(0, nullptr, nullptr);
+         ctx->CopyResource(gd.tex_snapshot.get(), gd.scene_color.get());
+         aa_result_srv = gd.srv_snapshot.get();
       }
 
       auto* const copy_vs = FindNativeShader(device_data.native_vertex_shaders, CompileTimeStringHash("Copy VS"));
@@ -1105,7 +1247,7 @@ class BrothersInArms final : public Game
          ctx->PSSetShaderResources(0, 2, null_srvs);
          device_data.has_drawn_main_post_processing = true;
       }
-      else if (aa_result_srv != gd.srv_snapshot.get() && copy_vs && copy_ps)
+      else if (aa_result_srv != scene_src_srv && aa_result_srv != gd.srv_snapshot.get() && copy_vs && copy_ps)
       {
          DrawCustomPixelShader(ctx, device_data.default_depth_stencil_state.get(), device_data.default_blend_state.get(), nullptr,
             copy_vs, copy_ps, aa_result_srv, gd.scene_rtv.get(), sdesc.Width, sdesc.Height, false);
@@ -1137,6 +1279,7 @@ public:
       reshade::unregister_event<reshade::addon_event::push_descriptors>(PatchedDraws::OnPushConstantBuffers<GetBoundStates>);
       reshade::unregister_event<reshade::addon_event::bind_vertex_buffers>(PatchedDraws::OnBindVertexBuffers<GetBoundStates>);
       reshade::unregister_event<reshade::addon_event::bind_index_buffer>(PatchedDraws::OnBindIndexBuffer<GetBoundStates>);
+      reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsAndDepthStencil);
    }
 
    void OnInit(bool) override
@@ -1178,6 +1321,7 @@ public:
       reshade::register_event<reshade::addon_event::push_descriptors>(PatchedDraws::OnPushConstantBuffers<GetBoundStates>);
       reshade::register_event<reshade::addon_event::bind_vertex_buffers>(PatchedDraws::OnBindVertexBuffers<GetBoundStates>);
       reshade::register_event<reshade::addon_event::bind_index_buffer>(PatchedDraws::OnBindIndexBuffer<GetBoundStates>);
+      reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsAndDepthStencil);
 
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = 12;
@@ -1223,21 +1367,34 @@ public:
 
       auto& gd = GetGameDeviceData(device_data);
 
-      com_ptr<ID3D11RenderTargetView> rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-      com_ptr<ID3D11DepthStencilView> dsv;
-      native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &rtvs[0], &dsv);
+      // Fast path: use tracked game RTVs/DSV (zero COM AddRef/Release per draw).
+      com_ptr<ID3D11RenderTargetView> fallback_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+      com_ptr<ID3D11DepthStencilView> fallback_dsv;
+      ID3D11RenderTargetView* rtvs_raw[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+      ID3D11RenderTargetView* const* rtvs = gd.tracked_rtvs;
+      ID3D11DepthStencilView* dsv = gd.tracked_dsv;
+      if (!gd.rtvs_tracked)
+      {
+         native_device_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &fallback_rtvs[0], &fallback_dsv);
+         for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+            rtvs_raw[i] = fallback_rtvs[i].get();
+         rtvs = rtvs_raw;
+         dsv = fallback_dsv.get();
+      }
 
       // Finalize 3D scene ONLY when transitioning cleanly out of 3D geometry (no DSV bound = 2D HUD, or post-process sampling scene).
-      // Do NOT trigger on depth-test-disabled draws that still have DSV bound (skybox, clouds, fog cards, flak).
       if (gd.scene_open && !gd.scene_finalized && gd.scene_draw_count >= kMinSceneDrawsToFinalize)
       {
          const char* trigger = nullptr;
-         if (rtvs[0] && rtvs[0] == gd.scene_rtv && !dsv)
+         if (rtvs[0] == gd.scene_rtv.get())
          {
-            trigger = "no_dsv";
+            // While scene_rtv is bound as RTV0, D3D11 forbids binding scene_color as a PS SRV — no PSGetShaderResources needed.
+            if (!dsv)
+               trigger = "no_dsv";
          }
-         else
+         else if (!dsv || !gd.bound_states.DepthTested(native_device_context))
          {
+            // Only fullscreen / non-depth-tested post-process passes sample scene_color; skip shadow/cubemap 3D passes.
             com_ptr<ID3D11ShaderResourceView> ps_srvs[4];
             native_device_context->PSGetShaderResources(0, 4, &ps_srvs[0]);
             for (auto& srv : ps_srvs)
@@ -1256,30 +1413,32 @@ public:
 
          if (trigger)
          {
-            FinalizeSceneBeforeHUD(native_device, native_device_context, cmd_list_data, device_data, trigger);
+            FinalizeSceneBeforeHUD(native_device, native_device_context, cmd_list_data, device_data, trigger, rtvs, dsv);
             return DrawOrDispatchOverrideType::None;
          }
       }
 
       if (!gd.scene_open && !gd.scene_finalized && rtvs[0] && dsv && gd.bound_states.DepthTested(native_device_context))
       {
-         OpenScene(native_device, native_device_context, device_data, rtvs[0].get(), dsv.get());
+         OpenScene(native_device, native_device_context, device_data, rtvs[0], dsv);
       }
 
       if (gd.scene_open && !gd.scene_finalized)
       {
          if (gd.sr_active && original_draw_dispatch_func && *original_draw_dispatch_func)
          {
-            if (DrawWithMotionVectors(native_device, native_device_context, cmd_list_data, device_data, original_shader_hashes, *original_draw_dispatch_func, rtvs, dsv.get()) ||
-                DrawWithJitter(native_device, native_device_context, cmd_list_data, device_data, original_shader_hashes, *original_draw_dispatch_func, rtvs, dsv.get()))
+            if (DrawWithMotionVectors(native_device, native_device_context, cmd_list_data, device_data, original_shader_hashes, *original_draw_dispatch_func, rtvs, dsv) ||
+                DrawWithJitter(native_device, native_device_context, cmd_list_data, device_data, original_shader_hashes, *original_draw_dispatch_func, rtvs, dsv))
                return DrawOrDispatchOverrideType::Replaced;
          }
-         else if (rtvs[0] == gd.scene_rtv && dsv && gd.bound_states.DepthTested(native_device_context))
+         else if (rtvs[0] == gd.scene_rtv.get() && dsv && gd.bound_states.DepthTested(native_device_context))
          {
             gd.scene_draw_count++;
          }
       }
 
+      // Non-MV / non-jitter draw: flush extra MV/reactive RTV and patched shaders before letting the game draw.
+      FlushMVExtraRTV(native_device_context, gd, rtvs, dsv);
       PatchedDraws::RestoreGameShader(native_device_context, &gd.mv_bound_vs);
       PatchedDraws::RestoreGameShader(native_device_context, &gd.mv_bound_ps);
       return DrawOrDispatchOverrideType::None;
@@ -1297,7 +1456,7 @@ public:
          {
             CommandListData dummy_cmd = {};
             dummy_cmd.is_primary = true;
-            FinalizeSceneBeforeHUD(native_device, ctx.get(), dummy_cmd, device_data, "present");
+            FinalizeSceneBeforeHUD(native_device, ctx.get(), dummy_cmd, device_data, "present", gd.rtvs_tracked ? gd.tracked_rtvs : nullptr, gd.tracked_dsv);
          }
       }
 
@@ -1331,8 +1490,16 @@ public:
       gd.scene_draw_count = 0;
       gd.mv_draw_count = 0;
       gd.jitter_draw_count = 0;
+      gd.mv_extra_rtv_state = 0;
+      gd.mv_bound_rtv0 = nullptr;
+      gd.mv_bound_dsv = nullptr;
+      gd.mv_rejected_rtv = nullptr;
+      gd.mv_jitter_bound = false;
+      gd.mv_last_cb = nullptr;
+      gd.mv_last_cb_entry = nullptr;
       gd.scene_color.reset();
       gd.scene_rtv.reset();
+      gd.scene_color_srv.reset();
       gd.scene_depth.reset();
       gd.scene_depth_srv.reset();
       gd.mv_frame_ended = true;
@@ -1434,9 +1601,9 @@ public:
    {
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
-         "Custom Luma Mod v2 for Brothers in Arms: Road to Hill 30 (UE2, DX9 -> DX11 via dgVoodoo2).\n"
+         "Custom Luma Mod v2.1 for Brothers in Arms: Road to Hill 30 (UE2, DX9 -> DX11 via dgVoodoo2).\n"
          "Native scRGB HDR via DisplayComposition (keeps in-game ps_1_1 / oFog RTs D3D9-clamped),\n"
-         "Luma HDR bloom, 16x Anisotropic Filtering, SMAA Ultra + RCAS, and DLSS / FSR 4 / FSR 3 / XeSS.");
+         "zero-copy scene linearization, optimized draw hooks, Luma HDR bloom, 16x AF, SMAA Ultra + RCAS, and DLSS / FSR 4 / FSR 3 / XeSS.");
       ImGui::PopTextWrapPos();
    }
 };
@@ -1445,7 +1612,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 {
    if (ul_reason_for_call == DLL_PROCESS_ATTACH)
    {
-      Globals::SetGlobals(PROJECT_NAME, "Brothers in Arms: Road to Hill 30 Luma HDR + SR Mod v2");
+      Globals::SetGlobals(PROJECT_NAME, "Brothers in Arms: Road to Hill 30 Luma HDR + SR Mod v2.1");
       Globals::VERSION = 2;
 
       // Upgrade ONLY the DXGI swapchain to 16-bit scRGB HDR; keep internal D3D9 ps_1_1 / oFog render targets
