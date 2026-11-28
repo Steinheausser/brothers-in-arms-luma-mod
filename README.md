@@ -15,6 +15,9 @@ A custom **[Luma-Framework](https://github.com/Filoppi/Luma-Framework)** ReShade
   - Soft, energy-preserving multi-octave bloom blended in linear light before HUD rendering.
 - **Guaranteed 16× Anisotropic Filtering**:
   - Enforced across `dgVoodoo.conf` (with point-sampled UI preserved), Luma's sampler upgrade (`samplers_upgrade_mode = 4`) + automatic SR mip LOD bias, and engine INI settings.
+- **Native 1:1 Windows Raw Mouse Input (`WM_INPUT`)**:
+  - Wraps `WinDrv!UWindowsViewport::Mouse` (`IDirectInputDevice8W`) with a zero-overhead `WM_INPUT` HID mouse proxy running on a dedicated message-only thread, feeding coalesced, unaccelerated 1:1 hardware counts directly to the engine while preserving mouse buttons, scroll wheel, Alt-Tab behavior, and ReShade overlay input blocking.
+  - Includes live **Enable Native 1:1 Raw Input** toggle and **Raw Input Sensitivity Scale** multiplier in the Luma overlay (`Home` → Add-ons → Luma).
 - **Modern Display & Engine Fixes**:
   - Borderless flip-model presentation (`flip_discard`) for HDR, VRR/FreeSync, instant Alt-Tab, and Lossless Scaling compatibility.
   - High-framerate optimization (`ReduceMouseLag=False` + `UseTripleBuffering=True` + zero-copy scene linearization + tracked RTV/DSV hooks): lifts 1440p gameplay from ~106–114 FPS to **340–465 FPS** with live FSR 4.1.2 + RCAS + Bloom + scRGB HDR.
@@ -29,7 +32,7 @@ To respect upstream licenses and avoid redistributing proprietary or game files 
 - **Included in this repository / release:**
   - `dist/Luma-Brothers in Arms.addon` — Our compiled 32-bit Luma addon (`Publishing-Release`)
   - `Luma-Upscaler.exe` *(in the [GitHub Release zip](https://github.com/Steinheausser/brothers-in-arms-luma-mod/releases/latest))* — 64-bit SR Bridge helper built from `Filoppi/Luma-Framework`
-  - `src/` — Full C++ source (`main.cpp`) and Visual Studio 2026 project (`Brothers in Arms.vcxproj`)
+  - `src/` — Full C++ source (`main.cpp`, `raw_input_mouse.h`) and Visual Studio 2026 project (`Brothers in Arms.vcxproj`)
   - `shaders/` — Our custom Brothers in Arms HLSL shaders + modified `Luma_DisplayComposition.hlsl`
   - `config/` — Pre-tuned `dgVoodoo.conf`, `ReShade.ini`, and convenience `.bat` launcher
 - **NOT redistributed (you download these from their official sources in the steps below):**
@@ -57,7 +60,7 @@ All mod files go inside your game's **`System`** folder (the folder containing `
 3. Copy **`config/ReShade.ini`** from this repo into `Brothers In Arms\System\` (adjust `PeakWhiteNits` to match your HDR monitor's peak brightness).
 
 ### Step 3: Install Luma Shared Shaders & This Mod
-1. Download **`Luma-Brothers-in-Arms-v2.1.0.zip`** from **[Releases](https://github.com/Steinheausser/brothers-in-arms-luma-mod/releases/latest)** (or grab the files from this repo).
+1. Download **`Luma-Brothers-in-Arms-v2.2.0.zip`** from **[Releases](https://github.com/Steinheausser/brothers-in-arms-luma-mod/releases/latest)** (or grab the files from this repo).
 2. Download the shared Luma shader libraries (`Shaders/Global/*` and `Shaders/Includes/*`) and `d3dcompiler_47_x32.dll` from **[Filoppi/Luma-Framework](https://github.com/Filoppi/Luma-Framework)** (any recent x32 Luma release zip also contains `Luma/Global/`, `Luma/Includes/`, and `Luma/d3dcompiler_47_x32.dll`).
 3. Place the shared `Luma/` folder into `Brothers In Arms\System\Luma\`.
 4. Extract this mod's files into `Brothers In Arms\System\`, **allowing our `Luma/Global/Luma_DisplayComposition.hlsl` to overwrite** the stock copy:
@@ -117,14 +120,22 @@ Place the **64-bit (`x64`)** upscaler DLLs for your GPU directly into `Brothers 
 
    [Engine.TerrainInfo]
    DecoDrawDistanceScale=3.000000
+
+   [GUI.GUIController]
+   MenuMouseAccel=0.000000
    ```
    > **Important:**
-   > - Set **`ReduceMouseLag=False`** and **`UseTripleBuffering=True`**. In Unreal Engine 2's `D3DDrv.dll`, `ReduceMouseLag=True` calls `GetBackBuffer()` → `LockRect(1×1, READONLY)` → `UnlockRect()` every single frame inside `Present()`, forcing a full CPU↔GPU pipeline stall and VRAM readback through dgVoodoo2 (~6.5 ms wasted per frame, capping performance around ~106–115 FPS). Disabling it unlocks **340–465+ FPS** with zero visual compromise.
+   > - Set **`ReduceMouseLag=False`** and **`UseTripleBuffering=True`**. In Unreal Engine 2's `D3DDrv.dll`, `ReduceMouseLag=True` calls `GetBackBuffer()` → `LockRect(1×1, READONLY)` → `UnlockRect()` every single frame inside `Present()`, forcing a full CPU↔GPU pipeline stall and VRAM readback through dgVoodoo2 (~6.5 ms wasted per frame, capping performance around ~106–115 FPS). Disabling it unlocks **340–475+ FPS** with zero visual compromise.
    > - Keep **`MinDesiredFrameRate=10.000000`** (the default). Raising it to 60 causes Unreal Engine 2 to dynamically pull distance fog and draw distance closer during brief frame-time spikes.
 
-3. **16:9 Hor+ Widescreen FOV Fix:**
+3. **16:9 Hor+ Widescreen FOV & 1:1 Mouse Smoothing/Acceleration Fix:**
    Update **`System\User.ini`**, **`System\DefUser.ini`**, AND **`%APPDATA%\Gearbox Software\Brothers In Arms\<ProfileName>\User.ini`**:
    ```ini
+   [Engine.PlayerInput]
+   MouseSmoothingMode=0
+   MouseSmoothingStrength=0.000000
+   MouseAccelThreshold=0.000000
+
    [Engine.PlayerController]
    DefaultFOV=81.000000
    DesiredFOV=81.000000

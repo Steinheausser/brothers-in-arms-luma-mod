@@ -32,6 +32,7 @@
 #include "..\..\Core\core.hpp"
 #include "motion_vector_patch.h"
 #include "patched_draws.h"
+#include "raw_input_mouse.h"
 
 #include <array>
 #include <atomic>
@@ -69,6 +70,8 @@ namespace
    float g_rcas_sharpness = 0.25f;
    bool g_luma_bloom_enable = true;
    bool g_hdr_grade_enable = true;
+   bool g_raw_mouse_enable = true;
+   float g_raw_mouse_sens = 1.0f;
 
    std::shared_mutex g_depth_upgrade_mutex;
    std::unordered_map<uint64_t, reshade::api::format> g_upgraded_depth_formats;
@@ -328,6 +331,12 @@ class BrothersInArms final : public Game
       DeviceData* const device_data = cmd_list->get_device()->get_private_data<DeviceData>();
       const CommandListData* const cmd_list_data = cmd_list->get_private_data<CommandListData>();
       return ((device_data && device_data->game && cmd_list_data && cmd_list_data->is_primary) ? &GetGameDeviceData(*device_data).bound_states : nullptr);
+   }
+
+   static bool OnOpenOverlay(reshade::api::effect_runtime*, bool open, reshade::api::input_source)
+   {
+      BiARawInput::g_overlay_open.store(open, std::memory_order_release);
+      return false;
    }
 
    static void OnBindRenderTargetsAndDepthStencil(reshade::api::command_list* cmd_list, uint32_t count, const reshade::api::resource_view* rtvs, reshade::api::resource_view dsv)
@@ -1280,6 +1289,7 @@ public:
       reshade::unregister_event<reshade::addon_event::bind_vertex_buffers>(PatchedDraws::OnBindVertexBuffers<GetBoundStates>);
       reshade::unregister_event<reshade::addon_event::bind_index_buffer>(PatchedDraws::OnBindIndexBuffer<GetBoundStates>);
       reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsAndDepthStencil);
+      reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(OnOpenOverlay);
    }
 
    void OnInit(bool) override
@@ -1322,6 +1332,7 @@ public:
       reshade::register_event<reshade::addon_event::bind_vertex_buffers>(PatchedDraws::OnBindVertexBuffers<GetBoundStates>);
       reshade::register_event<reshade::addon_event::bind_index_buffer>(PatchedDraws::OnBindIndexBuffer<GetBoundStates>);
       reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargetsAndDepthStencil);
+      reshade::register_event<reshade::addon_event::reshade_open_overlay>(OnOpenOverlay);
 
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = 12;
@@ -1351,6 +1362,7 @@ public:
 
    void OnDestroyDeviceData(DeviceData& device_data) override
    {
+      BiARawInput::Shutdown(true);
       delete static_cast<BrothersInArmsDeviceData*>(device_data.game);
       device_data.game = nullptr;
    }
@@ -1446,6 +1458,7 @@ public:
 
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
    {
+      BiARawInput::EnsureInstalled();
       auto& gd = GetGameDeviceData(device_data);
 
       if (gd.scene_open && !gd.scene_finalized && gd.scene_draw_count >= 4)
@@ -1519,6 +1532,10 @@ public:
       reshade::get_config_value(nullptr, NAME, "RCASSharpness", g_rcas_sharpness);
       reshade::get_config_value(nullptr, NAME, "HDRGradeEnable", g_hdr_grade_enable);
       reshade::get_config_value(nullptr, NAME, "LumaBloomEnable", g_luma_bloom_enable);
+      reshade::get_config_value(nullptr, NAME, "RawMouseInput", g_raw_mouse_enable);
+      reshade::get_config_value(nullptr, NAME, "RawMouseSensitivityScale", g_raw_mouse_sens);
+      BiARawInput::g_enabled.store(g_raw_mouse_enable, std::memory_order_relaxed);
+      BiARawInput::g_sens_scale.store(g_raw_mouse_sens, std::memory_order_relaxed);
 
       auto& gs = cb_luma_global_settings.GameSettings;
       reshade::get_config_value(nullptr, NAME, "Exposure", gs.Exposure);
@@ -1595,15 +1612,36 @@ public:
       if (ImGui::IsItemDeactivatedAfterEdit())
          reshade::set_config_value(nullptr, NAME, "BloomThreshold", gs.BloomThreshold);
       ImGui::EndDisabled();
+
+      ImGui::SeparatorText("Mouse Input (Native 1:1 Raw Input)");
+      if (ImGui::Checkbox("Enable Native 1:1 Raw Input (WM_INPUT)", &g_raw_mouse_enable))
+      {
+         BiARawInput::g_enabled.store(g_raw_mouse_enable, std::memory_order_relaxed);
+         reshade::set_config_value(nullptr, NAME, "RawMouseInput", g_raw_mouse_enable);
+      }
+      ImGui::BeginDisabled(!g_raw_mouse_enable);
+      if (ImGui::SliderFloat("Raw Input Sensitivity Scale", &g_raw_mouse_sens, 0.1f, 3.0f, "%.2fx"))
+         BiARawInput::g_sens_scale.store(g_raw_mouse_sens, std::memory_order_relaxed);
+      if (ImGui::IsItemDeactivatedAfterEdit())
+         reshade::set_config_value(nullptr, NAME, "RawMouseSensitivityScale", g_raw_mouse_sens);
+      if (DrawResetButton<float, false>(g_raw_mouse_sens, 1.0f, "RawMouseSens"))
+      {
+         BiARawInput::g_sens_scale.store(g_raw_mouse_sens, std::memory_order_relaxed);
+         reshade::set_config_value(nullptr, NAME, "RawMouseSensitivityScale", g_raw_mouse_sens);
+      }
+      ImGui::EndDisabled();
+      ImGui::TextDisabled("Raw Input Status: %s",
+         !g_raw_mouse_enable ? "Disabled (Legacy DirectInput8)" :
+         (BiARawInput::IsActive() ? "Active (1:1 WM_INPUT -> WinDrv::Mouse)" : "Waiting for WinDrv::Mouse..."));
    }
 
    void PrintImGuiAbout() override
    {
       ImGui::PushTextWrapPos(0.f);
       ImGui::Text(
-         "Custom Luma Mod v2.1 for Brothers in Arms: Road to Hill 30 (UE2, DX9 -> DX11 via dgVoodoo2).\n"
-         "Native scRGB HDR via DisplayComposition (keeps in-game ps_1_1 / oFog RTs D3D9-clamped),\n"
-         "zero-copy scene linearization, optimized draw hooks, Luma HDR bloom, 16x AF, SMAA Ultra + RCAS, and DLSS / FSR 4 / FSR 3 / XeSS.");
+         "Custom Luma Mod v2.2 for Brothers in Arms: Road to Hill 30 (UE2, DX9 -> DX11 via dgVoodoo2).\n"
+         "Native scRGB HDR via DisplayComposition, 1:1 WM_INPUT Raw Mouse Input, zero-copy scene linearization,\n"
+         "Luma HDR bloom, 16x AF, SMAA Ultra + RCAS, and DLSS / FSR 4 / FSR 3 / XeSS.");
       ImGui::PopTextWrapPos();
    }
 };
@@ -1612,7 +1650,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 {
    if (ul_reason_for_call == DLL_PROCESS_ATTACH)
    {
-      Globals::SetGlobals(PROJECT_NAME, "Brothers in Arms: Road to Hill 30 Luma HDR + SR Mod v2.1");
+      Globals::SetGlobals(PROJECT_NAME, "Brothers in Arms: Road to Hill 30 Luma HDR + SR + RawInput Mod v2.2");
       Globals::VERSION = 2;
 
       // Upgrade ONLY the DXGI swapchain to 16-bit scRGB HDR; keep internal D3D9 ps_1_1 / oFog render targets
@@ -1630,6 +1668,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
    }
    else if (ul_reason_for_call == DLL_PROCESS_DETACH)
    {
+      BiARawInput::Shutdown(false);
       BrothersInArms::UnregisterEvents();
    }
 
