@@ -1,0 +1,11 @@
+*.log
+*.pdb
+*.lib
+*.exp
+*.obj
+*.tlog
+*.zip
+_luma_build/
+_luma_rebuild/
+Binaries/
+.vs/
