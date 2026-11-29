@@ -35,6 +35,7 @@ To respect upstream licenses and avoid redistributing proprietary or game files 
   - `src/` — Full C++ source (`main.cpp`, `raw_input_mouse.h`) and Visual Studio 2026 project (`Brothers in Arms.vcxproj`)
   - `shaders/` — Our custom Brothers in Arms HLSL shaders + modified `Luma_DisplayComposition.hlsl`
   - `config/` — Pre-tuned `dgVoodoo.conf`, `ReShade.ini`, and convenience `.bat` launcher
+  - `optional/modern-controls/` *(also available as a separate **[`BiA-Modern-Controls-v1.0.zip`](https://github.com/Steinheausser/brothers-in-arms-luma-mod/releases/latest)** download)* — Optional modern FPS & Tactical RTS controls + tutorial prompt fix patcher (patches your local INI/`.int` files in-place with automatic backups; no original game files redistributed)
 - **NOT redistributed (you download these from their official sources in the steps below):**
   - **dgVoodoo2** (`d3d9.dll`)
   - **ReShade 6.x with Full Add-on Support** (`dxgi.dll`)
@@ -147,6 +148,36 @@ Place the **64-bit (`x64`)** upscaler DLLs for your GPU directly into `Brothers 
    bUseLowDetailTextures=false
    ```
    *(Use `75` for 16:10, `81` for 16:9, or `98` for 21:9 ultrawide.)*
+
+---
+
+## Optional Download: Modern FPS & Tactical RTS Controls (+ Tutorial Prompt Fixes)
+
+If you want modern PC shooter & squad-command controls instead of the 2005 defaults (`E` / `Middle Mouse` to aim, `Right Mouse` to command, `Tab` to switch weapons, `V` for Situational Awareness), a **separate optional download** is available on the **[Releases](https://github.com/Steinheausser/brothers-in-arms-luma-mod/releases/latest)** page (**`BiA-Modern-Controls-v1.0.zip`**) and in [`optional/modern-controls/`](optional/modern-controls/).
+
+### Key Changes
+| Action | Modern Bind(s) | Replaces (2005 Default) |
+|---|---|---|
+| **Aim Down Sights / SA Zoom** | **`Right Mouse`** | `E` / `Middle Mouse` |
+| **Squad / Tank Command Ring** | **Hold `E`** (or **`Mouse 4`**) — *+ `Left Mouse` to Assault, `Space` to Cancel* | `Right Mouse` |
+| **Situational Awareness (RTS View)** | **`Tab`** *(Scroll Wheel or `Left`/`Right` cycles markers)* | `V` |
+| **Switch Weapon** | **`Q`** / **`Mouse Wheel Up & Down`** | `Tab` |
+| **Melee Attack** | **`V`** / **`Mouse 5`** | `Q` |
+| **Reload / Context Use** | **`R`** / **`F`** | `R` / `F` *(prompt now shows both)* |
+| **Crouch (Toggle)** | **`Ctrl`** / **`C`** | `Ctrl` / `C` *(fixed `'CTRL'` display)* |
+| **Select Fire / Assault Team** | **`1`** (Fire) / **`2`** (Assault) • **`Shift`** (Cycle / Hold Fall In) • **`Z`/`X`** (Fall In / Out) | `1` Assault / `2` Fire |
+
+### Tutorial & Key-Name Fixes Included
+- Updates `System\keys.int` (`Ctrl`, `Alt`, `Mouse4`–`Mouse8`, etc.) and `System\TrainingButtons.int` (`KEY_Space` fallback) so tutorials render clean uppercase labels.
+- Fixes broken legacy Gearbox hint tokens (`%duck%`, `%jump%`, `%fire%`, `%use%`) in `D0_0130_EAGLES.int` and `D1_0900_VIERVILLE.int`, and updates the reload tutorial prompt to display both `'R'` and `'F'`.
+- Secondary mouse binds (`Mouse4`, `Mouse5`, `MouseWheelUp/Down`) sit at higher virtual-key codes than the primary keyboard keys so every tutorial and Controls menu entry displays the clean primary key/mouse icon.
+
+### How to Install (Separate Optional Package)
+1. Download **`BiA-Modern-Controls-v1.0.zip`** from **[Releases](https://github.com/Steinheausser/brothers-in-arms-luma-mod/releases/latest)** and extract it anywhere.
+2. Double-click **`Install-ModernControls.bat`** *(or run `.\Install-ModernControls.ps1 -GameSystemDir "D:\Games\Brothers In Arms\System"` in PowerShell)*.
+   - Automatically backs up originals to `<GameRoot>\_backup_modern_controls\` before patching `System\DefUser.ini`, `System\User.ini`, all `%APPDATA%\Gearbox Software\Brothers In Arms\*\User.ini` profiles, and the four `.int` files — preserving your existing FOV, sensitivity, audio, and profile name.
+3. To revert at any time, double-click **`Uninstall-ModernControls.bat`** *(or run `.\Install-ModernControls.ps1 -Uninstall`)*.
+4. Prefer manual editing? See [`optional/modern-controls/README.md`](optional/modern-controls/README.md) and [`optional/modern-controls/modern-controls-keybinds.ini`](optional/modern-controls/modern-controls-keybinds.ini).
 
 ---
 
