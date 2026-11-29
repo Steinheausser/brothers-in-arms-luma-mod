@@ -25,6 +25,22 @@ A custom **[Luma-Framework](https://github.com/Filoppi/Luma-Framework)** ReShade
 
 ---
 
+## Visual Comparisons & HDR Verification
+
+All screenshots below were captured live in-game on **Mission 3 (`D0_1015_XYZ`)** at **2560×1440** (AMD Radeon RX 9070 XT, FSR 4.1.2 via Luma SR Bridge, `RCASSharpness=0.25`, `GamePaperWhiteNits=203`, `PeakWhiteNits=1150`, `HDRBoost=0.75`).
+
+### scRGB HDR Analysis (Lilium HDR Analysis)
+Live 16-bit FP16 scRGB output measured with [Lilium's HDR Analysis](https://github.com/EndlesslyFlowering/ReShade_HDR_shaders): smooth `PumboAutoHDR` highlight expansion above 203-nit paper white up to **800.6 nits** on sunlit Normandy sky highlights, natural **61.6-nit** scene average, clean shadow floor (**2.25 nits**), and **0.000% invalid gamut**.
+
+![scRGB HDR Analysis](docs/screenshots/hdr-analysis-scrgb.jpg)
+
+### Anti-Aliasing Comparison: No AA vs. SMAA Ultra vs. FSR 4 Native AA (3× Zoom)
+Pixel-matched 3× nearest-neighbor crops from identical camera frames comparing vanilla un-antialiased 1440p (`sr_ran=0, SMAA=0`), depth-predicated **SMAA Ultra + RCAS** (`sr_ran=0, SMAA=1`), and **FSR 4 Native AA + RCAS** (`sr_ran=1`, sub-pixel Halton jitter + per-vertex motion vectors + reactive masks). Notice how FSR 4 eliminates stair-stepping on diagonal geometry (M1 Garand barrel, radio whip antenna) and temporally resolves 1-bit alpha-tested foliage and grass blades far beyond single-frame post-process SMAA.
+
+![Anti-Aliasing Comparison: No AA vs SMAA Ultra vs FSR 4 Native AA](docs/screenshots/aa-comparison-fsr4.png)
+
+---
+
 ## What Is Included (and What Is Not)
 
 To respect upstream licenses and avoid redistributing proprietary or game files we did not create:
